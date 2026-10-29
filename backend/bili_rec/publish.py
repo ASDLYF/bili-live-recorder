@@ -16,16 +16,46 @@ def _strip_part_suffix(title):
 
 
 def publish_items(store, settings, cookie, item_ids, log, delete_local=None):
+    """投稿入口。
+
+    所有投稿都必须从这里进来：daemon 的三个 worker（rolling / catchup / retry）
+    和用户在面板上点的「重试」最后都落到这个函数。抢到跨进程锁之后才真正开投，
+    否则两边同时提交只会让 B 站的 21070 越撞越久。
+    """
+    if not store.acquire_publish_lock():
+        log('另一个投稿进程正在提交稿件，本次跳过 %d 条（避免撞频率限制）',
+            len(item_ids or []))
+        return {'ok': False, 'busy': True, 'retryable': False,
+                'error': '另一个投稿进程正在提交稿件，本次跳过',
+                'done': [], 'failed': []}
+    try:
+        return _publish_items(store, settings, cookie, item_ids, log, delete_local)
+    finally:
+        store.release_publish_lock()
+
+
+def _publish_items(store, settings, cookie, item_ids, log, delete_local=None):
     """按会话分组投稿。item_ids 顺序即分P 顺序。"""
     data = store.queue()
     by_id = {it['id']: it for it in data.get('items') or []}
     wanted = [by_id[i] for i in item_ids if i in by_id]
     if not wanted:
         return {'ok': False, 'error': '队列里没有这些条目', 'done': [], 'failed': []}
-    missing = [it['id'] for it in wanted
-               if it.get('status') not in ('pending', 'failed')]
+    # 允许 uploaded 进来：那是「文件已经传完、只差提交」的条目（upload.py 的生成物）。
+    # 放它过闸门是为了重试时能走「只提交、不重传」的路径 —— 21070 是提交阶段的
+    # 频率限制，把几百 MB 再传一遍不但没用，还会额外撞 preupload 的风控。
+    ok_states = ('pending', 'failed', 'uploaded')
+    missing = [it['id'] for it in wanted if it.get('status') not in ok_states]
     if missing:
-        return {'ok': False, 'error': '这些条目已经投过、正在投，或不可投：%s' % ', '.join(missing)}
+        # 以前这里是**整批拒绝**：队列里只要有一条卡在 uploading 的僵死条目，
+        # 补投 24 条就会一条都投不出去，面板上看着就是「队列卡住不动」。
+        # 现在只跳过不可投的那几条，其余照投，跳过的名单回给调用方。
+        log('跳过 %d 条不可投的条目（已投过/正在投）：%s',
+            len(missing), ', '.join(missing))
+    wanted = [it for it in wanted if it.get('status') in ok_states]
+    if not wanted:
+        return {'ok': False, 'error': '这些条目已经投过、正在投，或不可投：%s' % ', '.join(missing),
+                'done': [], 'failed': [], 'retryable': False, 'skipped': missing}
 
     groups = {}
     order = []
@@ -36,23 +66,45 @@ def publish_items(store, settings, cookie, item_ids, log, delete_local=None):
             order.append(key)
         groups[key].append(it)
 
-    totals = {'done': [], 'failed': []}
+    totals = {'done': [], 'failed': [], 'retryable': False}
     for key in order:
         items = sorted(groups[key], key=lambda x: int(x.get('partIndex') or 1))
-        totals.update(_publish_group(store, settings, cookie, items, log,
-                                     delete_local if delete_local is not None
-                                     else settings.get('deleteLocalAfterPublish', True)))
-    return {'ok': True, **totals,
-            'done': totals['done'], 'failed': totals['failed']}
+        out = _publish_group(store, settings, cookie, items, log,
+                             delete_local if delete_local is not None
+                             else settings.get('deleteLocalAfterPublish', True))
+        totals['done'] += out.get('done') or []
+        totals['failed'] += out.get('failed') or []
+        # 只要有一组是「可重试失败」，整批就带 retryable 标记，
+        # daemon 据此进入全局冷却（不是每组各退各的，那样节奏会互相顶）
+        totals['retryable'] = totals['retryable'] or bool(out.get('retryable'))
+    return {'ok': True, 'done': totals['done'], 'failed': totals['failed'],
+            'retryable': totals['retryable'], 'skipped': missing}
 
 
 def _publish_group(store, settings, cookie, items, log, delete_local):
     done, failed = [], []
     uploaded = []
     first = items[0]
+    retryable = False
     try:
         for it in items:
             path = it.get('file') or ''
+            prev_name = it.get('uploadedName') or ''
+            # 复用上次已经传完的 B 站 filename，绝不重传整份文件。
+            # 21070 发生在 submit 这一步，文件早就传好了；以前重试时从头再传一遍，
+            # 几分钟白等不说，preupload 还会跟着撞风控，越重越糟。
+            # filename 是 B 站侧的对象名（upos_uri 的 basename），跟本地文件删没删无关。
+            # 不按 status 判断：面板上的「重试」会把 failed 改回 pending，uploadedName 却留着，
+            # 那种情况同样不该重传。
+            if prev_name:
+                log('复用已上传的文件：%s（%s，跳过重传）',
+                    prev_name, os.path.basename(path) or '本地已删')
+                uploaded.append({'filename': prev_name, 'title': it.get('title') or ''})
+                store.queue_update(it['id'], {'status': 'uploaded', 'phase': 'submit'})
+                store.set_upload_status(it['id'], {
+                    'phase': 'uploaded', 'percent': 100,
+                    'note': '复用已上传的文件，等待提交'})
+                continue
             if not os.path.exists(path):
                 raise RuntimeError('文件不见了：%s' % path)
             store.queue_update(it['id'], {'status': 'uploading', 'phase': 'upload'})
@@ -75,18 +127,24 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
             store.set_upload_status(it['id'], {
                 'phase': 'uploaded', 'percent': 100, 'note': '已上传，等待合并提交'})
             uploaded.append({'filename': res['filename'], 'title': it.get('title') or ''})
-            # 记下 B 站侧的 filename：以后要改可见范围/编辑稿件还得用它
+            # 记下 B 站侧的 filename：以后要改可见范围/编辑稿件还得用它，
+            # 提交失败重试时也靠它跳过重传（uploadedName 就是为此存在的）。
             store.queue_update(it['id'], {'status': 'uploaded', 'phase': 'submit',
                                           'uploadedName': res['filename']})
 
         # 封面：优先用本组第一条的封面
-        cover_url = ''
-        if first.get('cover') and os.path.exists(first['cover']):
+        # 封面也缓存下来（coverUrl）：重试时直接复用，少调一次上传接口就少一次撞风控的机会
+        cover_url = first.get('cachedCoverUrl') or ''
+        if not cover_url and first.get('cover') and os.path.exists(first['cover']):
             try:
                 cover_url = up.upload_cover(cookie, first['cover'])
                 log('封面上传成功：%s', cover_url)
+                for it in items:
+                    store.queue_update(it['id'], {'cachedCoverUrl': cover_url})
             except Exception as e:
                 log('封面上传失败（不影响投稿）：%s', e)
+        elif cover_url:
+            log('复用上次已上传的封面')
 
         title = _strip_part_suffix(first.get('title') or '')
         if len(items) > 1:
@@ -120,6 +178,14 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
         res = up.submit(cookie, meta)
         aid, bvid = res.get('aid'), res.get('bvid')
         log('投稿成功：aid=%s bvid=%s', aid, bvid)
+        # 提交成功就立刻把 aid/bvid 落到 upload 进度文件里。
+        # 万一后面设可见范围 / 等审核时进程被杀，队列状态还停在 uploaded，
+        # 重启后的 _reconcile 会拿这个痕迹把它补成 done —— 没有它就只能标 failed
+        # 再投一遍，而同一条视频被投两遍是最难收拾的事故（p00039 就是这么来的）。
+        for it in items:
+            store.set_upload_status(it['id'], {
+                'phase': 'done', 'percent': 100, 'note': '已投稿（已提交）',
+                'aid': aid, 'bvid': bvid, 'submitted': True})
 
         vis = first.get('visibility') or settings.get('visibility') or 'private'
         if vis not in ('private', 'public', 'scheduled'):
@@ -176,6 +242,9 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
             store.queue_update(it['id'], {
                 'status': 'done', 'aid': aid, 'bvid': bvid,
                 'submittedAt': time.time(), 'visibility': vis,
+                # 投成了就把上次的失败痕迹擦掉：状态字段是 update 语义，
+                # 不清的话界面会一直挂着旧错误，重投白名单也可能误判
+                'error': '', 'retryable': False, 'attempts': 0,
                 'visibilityApplied': vis_result.get('applied'),
                 'visibilityNote': vis_result.get('message') or vis_result.get('note') or '',
                 'seasonId': season_result.get('id') or 0,
@@ -220,10 +289,26 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
                         'keepReason': '未通过审核，本地文件已保留：%s' % review.get('reason')})
     except Exception as e:
         msg = str(e)
-        log('投稿失败：%s', msg)
+        # 可重试 = 风控/限流这类「等一会儿就过」的错（upload.RetryableError 的 retryable 字段）。
+        # 其它错（参数错、文件丢了、cookie 失效）照旧当终态失败，绝不无脑重投。
+        retryable = up.is_retryable(e)
+        if retryable:
+            log('投稿被限流：%s（等冷却结束后自动重试，已上传的分P 不会重传）', msg)
+        else:
+            log('投稿失败：%s', msg)
+        code = getattr(e, 'code', None)
+        retry_after = int(getattr(e, 'retry_after', 0) or 0)
         for it in items:
-            store.queue_update(it['id'], {'status': 'failed', 'error': msg,
-                                          'failedAt': time.time()})
-            store.set_upload_status(it['id'], {'phase': 'failed', 'note': msg})
+            attempts = int(it.get('attempts') or 0) + 1
+            store.queue_update(it['id'], {
+                'status': 'failed', 'error': msg, 'failedAt': time.time(),
+                # retryable 是重投白名单的依据：daemon 的 _queue_retry_worker 只自动
+                # 捡这一类（外加历史数据里能认出 21070 的老条目）
+                'retryable': retryable, 'retryAfter': retry_after, 'errorCode': code,
+                'attempts': attempts,
+            })
+            store.set_upload_status(it['id'], {
+                'phase': 'failed', 'note': msg,
+                'retryable': retryable, 'attempts': attempts})
             failed.append(it['id'])
-    return {'done': done, 'failed': failed}
+    return {'done': done, 'failed': failed, 'retryable': retryable}

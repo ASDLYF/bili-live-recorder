@@ -29,6 +29,14 @@ def disk_free_gb(path):
 
 
 class Daemon:
+    # 撞 21070（投稿频率过快）后的全局冷却：第一次 60 秒，之后每次翻倍，封顶 30 分钟。
+    # 这个状态必须是 daemon 级的，不能每个 worker 各算各的 —— B 站限的是**账号**，
+    # rolling 和 retry 分开退避等于两边轮流去撞同一堵墙，只会把窗口越撞越长。
+    PUB_COOLDOWN_BASE = 60
+    PUB_COOLDOWN_MAX = 1800
+    # 组与组之间的最小间隔：B 站要求投稿间隔 > 30 秒，一口气连投必撞 21070
+    PUB_GROUP_GAP = 40
+
     def __init__(self, work_root, cookie='', log_path=''):
         self.work_root = os.path.abspath(work_root)
         self.log_path = log_path or os.path.join(self.work_root, 'daemon.log')
@@ -40,6 +48,11 @@ class Daemon:
         self._offline_hits = {}   # mid -> 连续「未开播」次数（防抖：避免掉线抖动切成两段）
         self._cooldown = {}       # mid -> 冷却到期时间（空转一次后别立刻重试）
         self._stop = threading.Event()
+        # ---- 投稿节流（rolling / catchup / retry 三个 worker 共用）----
+        self._pub_lock = threading.Lock()   # 同一时刻只允许一个 worker 投
+        self._pub_cool_until = 0.0          # 全局冷却到期时间（限流期间谁都不许投）
+        self._pub_streak = 0                # 连续被限流的次数，指数退避的指数就是它
+        self._retry_now = threading.Event()  # 让补投 worker 立刻跑一轮（启动补投用）
         self.started = now()
         self.events_path = os.path.join(self.work_root, 'events.jsonl')
         self.control_path = os.path.join(self.work_root, 'control.json')
@@ -70,9 +83,17 @@ class Daemon:
         except Exception:
             self.log.exc('恢复残留会话失败（继续运行）')
         settings = self.store.reload_settings()
+        # 重启不该等于「冷却清零」：队列里刚被 21070 打回来的条目说明限流窗口还在
+        try:
+            self._restore_publish_cooldown()
+        except Exception:
+            self.log.exc('恢复投稿冷却失败（继续运行）')
         # 长直播滚动投稿：满 partSeconds 切出来的分P 不等下播，当场投出去再删本地
         rolling = threading.Thread(target=self._rolling_worker, name='rolling', daemon=True)
         rolling.start()
+        # 补投 worker：队列里 pending / 可重试 failed 的兜底，90 秒一轮
+        threading.Thread(target=self._queue_retry_worker, name='retry',
+                         daemon=True).start()
         threading.Thread(target=self._catchup_publish, name='catchup', daemon=True).start()
         last_poll = 0.0
         try:
@@ -98,6 +119,8 @@ class Daemon:
 
     def stop(self):
         self._stop.set()
+        # 叫醒可能正在等 90 秒的补投 worker，别让它拖到收尾之后
+        self._retry_now.set()
 
     def _acquire(self):
         """单实例锁：daemon.json 可能被手动杀进程弄脏，所以再用 O_EXCL 锁文件兜一层。"""
@@ -386,31 +409,205 @@ class Daemon:
         if not self.recorders:
             self._keep_awake(False)
 
-    # ------------------------------------------------------------ 补投
+    # ------------------------------------------------------------ 投稿节流（全局）
+
+    def _publish_gate(self, settings, item_ids, log, source=''):
+        """**所有**自动投稿的唯一入口：串行 + 全局冷却 + 指数退避。
+
+        返回 publish.publish_items 的结果，另带两个标记：
+          cooling=True  —— 冷却期里没投，条目还躺在队列里，等这一轮结束再来
+          retryable=True —— 撞了 21070 这类限流，冷却已按倍数抬高
+
+        为什么要这么绕：B 站的「投稿频率过快」是账号级计数器，rolling 切线投稿、
+        启动补投、失败重投三个 worker 谁先谁后都会算进同一个计数器。以前它们
+        各投各的，一条 21070 之后另外两条还在往下冲，结果全组被打回，队列就卡死了。
+        """
+        ids = list(item_ids or [])
+        if not ids:
+            return {'done': [], 'failed': [], 'cooling': False, 'retryable': False}
+        base = int(settings.get('publishCooldownBase') or self.PUB_COOLDOWN_BASE)
+        cap = int(settings.get('publishCooldownMax') or self.PUB_COOLDOWN_MAX)
+        # 先在锁外瞄一眼冷却：省得每轮都白抢锁、白读一遍队列
+        left = self._pub_cool_until - time.time()
+        if left > 0:
+            log('投稿冷却中（还剩 %d 秒，来源=%s），这 %d 条先留在队列里',
+                int(left) + 1, source or 'unknown', len(ids))
+            return {'done': [], 'failed': [], 'cooling': True, 'retryable': False,
+                    'wait': int(left) + 1}
+        with self._pub_lock:
+            # 拿锁后再判一次：可能刚才那个 worker 已经把冷却抬起来了
+            left = self._pub_cool_until - time.time()
+            if left > 0:
+                log('投稿冷却中（还剩 %d 秒，来源=%s），这 %d 条先留在队列里',
+                    int(left) + 1, source or 'unknown', len(ids))
+                return {'done': [], 'failed': [], 'cooling': True, 'retryable': False,
+                        'wait': int(left) + 1}
+            out = publish.publish_items(self.store, settings, self.cookie, ids, log)
+            if out.get('busy'):
+                # 别的进程（面板上的手动重试 / 命令行）正在投：不动冷却计数，本次让路
+                log('别的进程正在投稿，%s 这轮跳过 %d 条', source or 'worker', len(ids))
+                return out
+            if out.get('retryable'):
+                self._pub_streak += 1
+                # 60 → 120 → 240 → 480 … 封顶 30 分钟
+                delay = min(cap, base * (2 ** max(0, self._pub_streak - 1)))
+                self._pub_cool_until = time.time() + delay
+                log('撞到 B 站投稿频率限制（连续第 %d 次）：全局冷却 %d 秒，到 %s',
+                    self._pub_streak, delay, iso(self._pub_cool_until))
+                self.event('publish-cooldown', '投稿被限流（连续第 %d 次），%d 秒内不再投稿' % (
+                    self._pub_streak, delay))
+            elif out.get('done'):
+                # 只有「真的投成过」才清零：非可重试的失败（文件丢了之类）不清零，
+                # 也不会额外加冷却，它本来就不该反复重投
+                if self._pub_streak:
+                    log('投稿成功，频率退避计数清零（之前连续被限流 %d 次）', self._pub_streak)
+                self._pub_streak = 0
+                self._pub_cool_until = 0.0
+            return out
+
+    def _restore_publish_cooldown(self):
+        """启动时按队列里的失败痕迹把冷却恢复起来。
+
+        重启会把内存里的「冷却到几点」清掉，如果队列里 10 秒前刚被 21070 打回，
+        新进程会立刻再投一次 —— 相当于每次重启都在限流窗口上再踹一脚，
+        B 站的计数是累积的，踹多了就变成更长的封禁。这里按最近一次失败时间补上冷却。
+        """
+        base = int(self.store.settings.get('publishCooldownBase') or self.PUB_COOLDOWN_BASE)
+        nowt = time.time()
+        recent = 0.0
+        for it in self.store.queue().get('items') or []:
+            if it.get('status') != 'failed':
+                continue
+            err = it.get('error') or ''
+            # 历史数据（这次改动之前写的 failed）没有 retryable 字段，靠文案认
+            if not (it.get('retryable') or '21070' in err or '频率过快' in err):
+                continue
+            recent = max(recent, float(it.get('failedAt') or 0))
+        if not recent:
+            return
+        until = recent + base
+        if until > nowt:
+            self._pub_cool_until = until
+            self._pub_streak = 1
+            self.log('队列里有 %d 秒前因限流失败的条目，先冷却 %d 秒再开投',
+                     int(nowt - recent), int(until - nowt))
+
+    def _retry_candidate(self, it):
+        """这条该不该被自动重投。
+
+        规则（宁保守不激进）：
+          pending                          → 投
+          failed + retryable=True          → 投（限流/风控，等冷却就是这么回事）
+          failed + retryable=False         → 不投（参数错、文件丢、cookie 失效，投也白投）
+          failed + 老数据（没有该字段）    → 认识 21070 / 「上传进程已退出」的投；
+                                             其它给一次机会（attempts<2），不无限重试
+        """
+        st = it.get('status')
+        if st == 'pending':
+            return True
+        if st != 'failed':
+            return False
+        if it.get('retryable') is False:
+            return False
+        if it.get('retryable') is True:
+            return True
+        err = it.get('error') or ''
+        if '21070' in err or '频率过快' in err or '上传进程已退出' in err:
+            return True
+        return int(it.get('attempts') or 0) < 2
+
+    # ------------------------------------------------------------ 补投 / 失败重投
 
     def _catchup_publish(self):
-        """启动后把上一次没收尾的 pending 补投一遍。
+        """启动后 20 秒，叫醒补投 worker 先把上次遗留的 pending 处理掉。
 
-        重启守护进程会把每路录制切成两段，旧段进了队列却没人投；
-        开了自动投稿就该补上，不然它们会一直躺在队列里等人工点。
+        这里以前是自己投一遍；现在投稿节奏统一走 _queue_retry_worker（它管冷却、
+        管退避、管「只提交不重传」），所以这里退化成一个触发器 ——
+        同一件事有两个地方各投一遍，正是当初 21070 被无限放大的原因。
         """
-        time.sleep(20)   # 先让轮询和录制稳定下来，别跟开播抢带宽
-        try:
+        if self._stop.wait(20):   # 先让轮询和录制稳定下来，别跟开播抢带宽
+            return
+        self.log('启动 20 秒，唤醒补投 worker')
+        self._retry_now.set()
+
+    def _queue_retry_worker(self):
+        """每 90 秒扫一遍队列：pending 和「可重试的 failed」自动重投。
+
+        为什么需要它：_rolling_worker 只管「录制中会话刚切出来的分P」，
+        _catchup_publish 只跑一次，两边都不看队列里已经 failed 的条目 ——
+        21070 一旦把某条打成 failed，它就永久躺在队列里，面板上还在但永远没人再投。
+        这个 worker 补的就是这个洞。
+        """
+        while not self._stop.is_set():
             settings = self.store.reload_settings()
-            if not settings.get('autoPublish'):
-                return
-            pend = [i for i in (self.store.queue().get('items') or [])
-                    if i.get('status') == 'pending']
-            if not pend:
-                return
-            self.log('补投上次遗留的 %d 条待发布', len(pend))
-            out = publish.publish_items(self.store, settings, self.cookie,
-                                        [i['id'] for i in pend],
-                                        Log(os.path.join(self.work_root, 'publish.log')))
-            self.event('published', '补投队列：成功 %d / 失败 %d' % (
-                len(out.get('done') or []), len(out.get('failed') or [])))
-        except Exception:
-            self.log.exc('补投失败')
+            interval = max(30, int(settings.get('publishRetrySeconds') or 90))
+            # 等下一轮（顺便被启动补投请求 / stop 提前叫醒），先等再投：
+            # 刚启动时磁盘和网络都紧，20 秒后由 _catchup_publish 主动叫一次
+            self._retry_now.wait(interval)
+            self._retry_now.clear()
+            if self._stop.is_set():
+                break
+            try:
+                self._queue_retry_tick()
+            except Exception:
+                self.log.exc('补投队列异常（继续运行）')
+
+    def _queue_retry_tick(self):
+        settings = self.store.reload_settings()
+        if not settings.get('autoPublish'):
+            return   # 关了自动投稿就只攒着等人工确认（跟 rolling 的策略保持一致）
+        # 冷却期内连队列都不用扫：反正一条也投不了，省下每 90 秒一遍的读盘和日志噪音
+        left = self._pub_cool_until - time.time()
+        if left > 0:
+            self.log('投稿冷却中（还剩 %d 秒），本轮不扫队列', int(left) + 1)
+            return
+        items = self.store.queue().get('items') or []
+        cand = [it for it in items if self._retry_candidate(it)]
+        if not cand:
+            return
+
+        # 分组：同一个 sessionId 的多个分P 要一次性提交（B 站一次投稿带多个 videos）
+        groups, order = {}, []
+        for it in cand:
+            key = it.get('sessionId') or it['id']
+            if key not in groups:
+                groups[key] = []
+                order.append(key)
+            groups[key].append(it)
+
+        limit = max(1, int(settings.get('publishRetryGroups') or 3))
+        log = Log(os.path.join(self.work_root, 'publish.log'))
+        log('补投扫描：候选 %d 条 / %d 组，本轮最多投 %d 组', len(cand), len(order), limit)
+        tried = 0
+        for key in order[:limit]:
+            if self._stop.is_set():
+                break
+            batch = sorted(groups[key], key=lambda x: int(x.get('partIndex') or 1))
+            # 投不了的就地判死（不是重试能救的情况），免得每轮都白捡一遍
+            hopeless = [i for i in batch
+                        if not (i.get('uploadedName')
+                                or (i.get('file') and os.path.exists(i.get('file') or '')))]
+            if hopeless:
+                for i in hopeless:
+                    self.store.queue_update(i['id'], {
+                        'status': 'failed', 'retryable': False,
+                        'error': '本地成品不在了，也没有已上传的记录，需要重新录或手动处理'})
+                log('跳过 %d 条：没有文件也没有已上传记录', len(hopeless))
+                continue
+            ids = [i['id'] for i in batch]
+            out = self._publish_gate(settings, ids, log, 'retry')
+            if out.get('cooling') or out.get('busy'):
+                break      # 冷却中 / 别人在投：本轮到此为止，别把节奏顶回去
+            tried += 1
+            if out.get('retryable'):
+                break      # 撞限流，冷却已经抬起来了，再试只是浪费
+            if out.get('done'):
+                self.event('published', '补投成功 %d 条' % len(out.get('done') or []),
+                           {'items': out.get('done')})
+            if tried < len(order[:limit]):
+                # 组间留 40 秒：B 站要求投稿间隔 >30 秒，连投必撞 21070
+                if self._stop.wait(self.PUB_GROUP_GAP):
+                    break
 
     # ------------------------------------------------------------ 滚动投稿
 
@@ -438,6 +635,13 @@ class Daemon:
             sess = ctx.get('session')
             if not sess or sess.data.get('status') not in ('recording', 'finalizing'):
                 continue
+            log = Log(sess.log_path())
+            # 先对一次账：上一轮因为限流「只入队没投成」的分P，等它真投成功了
+            # 就把当时留着的原始 FLV 删掉，否则那些 flv 永远没人清，白占磁盘
+            try:
+                self._cleanup_rolling_raw(sess, log)
+            except Exception:
+                self.log.exc('清理滚动投稿原始 FLV 失败（继续运行）')
             pend = [p for p in sess.parts()
                     if p.get('status') == 'closed'
                     and not p.get('published')
@@ -447,7 +651,6 @@ class Daemon:
             idx = sorted(int(p['index']) for p in pend)
             names = sess.data.get('uname')
             self.log('滚动投稿开始：%s 分P %s', names, idx)
-            log = Log(sess.log_path())
             # 这一轮先别删原始 flv：投稿失败还得靠它重来，成功后再清
             s2 = dict(settings)
             s2['keepRawFlv'] = True
@@ -459,8 +662,7 @@ class Daemon:
                     sess.update_part(i, {'published': True, 'publishedAt': time.time(),
                                          'skipReason': 'empty'})
                 continue
-            out = publish.publish_items(self.store, settings, self.cookie,
-                                        [i['id'] for i in items], log)
+            out = self._publish_gate(settings, [i['id'] for i in items], log, 'rolling')
             ok_ids = set(out.get('done') or [])
             if ok_ids:
                 # 投稿链路走通了才删原始 flv（成品 mp4 由 publish 的「审核通过再删」处理）
@@ -479,7 +681,52 @@ class Daemon:
                                                'items': sorted(ok_ids)})
                 self.log('滚动投稿完成：%s 分P %s', names, sorted(ok_ids))
             else:
-                self.log('滚动投稿失败：%s 分P %s，等下轮重试', names, idx)
+                # 没投成（冷却中/被限流/终态失败）也要标 published：
+                # 条目已经进队列了，交给 _queue_retry_worker 补投。
+                # 不标的话下一轮 tick 会重新 finalize 同一个分P → queue_add 出第二条，
+                # 同一条视频被投两遍（以前失败分支就是这个坑，转换+入队每 60 秒重来一次）。
+                # queuedOnly 让 _cleanup_rolling_raw 知道这些分P 的原始 FLV 还没删。
+                for i in idx:
+                    sess.update_part(i, {'published': True, 'publishedAt': time.time(),
+                                         'queuedOnly': True})
+                self.log('滚动投稿本轮未投出：%s 分P %s（冷却中或失败），%s',
+                         names, idx,
+                         '等冷却结束由补投 worker 接手' if (out.get('cooling')
+                                                          or out.get('retryable'))
+                         else '条目留在队列里等补投/人工处理')
+
+    def _cleanup_rolling_raw(self, sess, log):
+        """补删滚动投稿的原始 FLV。
+
+        滚动投稿被限流推迟时，那一段 flv 这一轮是不删的（要留着重传兜底）；
+        等队列里这条真正投成（status=done）以后，它就成了纯粹的磁盘占用 ——
+        一场 6 小时的直播能攒出好几 GB。每个滚动 tick 顺手对一次账。
+        """
+        try:
+            latest = {}
+            for it in self.store.queue().get('items') or []:
+                if it.get('sessionId') != sess.id:
+                    continue
+                try:
+                    latest[int(it.get('partIndex') or 0)] = it
+                except (TypeError, ValueError):
+                    continue
+        except Exception:
+            return
+        for p in sess.parts():
+            if not p.get('queuedOnly') or p.get('rawDeleted'):
+                continue
+            it = latest.get(int(p.get('index') or 0)) or {}
+            if it.get('status') != 'done':
+                continue     # 还没投成，flv 留着（重传要用）
+            f = p.get('file') or ''
+            if f and os.path.exists(f):
+                try:
+                    os.remove(f)
+                    log('补删滚动投稿的原始 FLV：%s', os.path.basename(f))
+                except Exception as e:
+                    log('补删原始 FLV 失败：%s', e)
+            sess.update_part(p.get('index'), {'rawDeleted': True})
 
     def _finalize_worker(self, mid, sess):
         settings = self.store.reload_settings()
@@ -502,8 +749,9 @@ class Daemon:
                     {'mid': mid, 'sessionId': sess.id, 'items': [i['id'] for i in items]})
                 if settings.get('autoPublish'):
                     self.log('已开启自动投稿，开始上传 %d 条', len(items))
-                    publish.publish_items(self.store, settings, self.cookie,
-                                          [i['id'] for i in items], log)
+                    # 走统一闸门：这里和滚动投稿、补投共享同一个冷却/锁，
+                    # 下播收尾时正好撞上别处在投，就排队等冷却，不硬冲
+                    self._publish_gate(settings, [i['id'] for i in items], log, 'finalize')
             else:
                 self.event('finalized', '%s 没有录到可用内容' % sess.data.get('uname'),
                            {'mid': mid, 'sessionId': sess.id})
@@ -573,6 +821,27 @@ class Daemon:
             if it.get('status') not in ('uploading', 'uploaded'):
                 continue
             up = self.store.upload_status(it['id']) or {}
+            # 先看「是不是其实已经投成功了」：上传进度里 phase=done 且带 aid，
+            # 说明投稿接口已经返回过 aid，只是队列状态没来得及写（进程正好被杀）。
+            # 这种情况必须补成 done —— 标 failed 会被补投 worker 再投一遍，
+            # 同一个视频在 B 站上就会出现两条稿件（p00039 现在是 uploading，
+            # 但它 uploads/p00039.json 里已经有 aid/bvid，就是活例子）。
+            if up.get('phase') == 'done' and (up.get('aid') or it.get('aid')):
+                self.store.queue_update(it['id'], {
+                    'status': 'done',
+                    'aid': up.get('aid') or it.get('aid'),
+                    'bvid': up.get('bvid') or it.get('bvid'),
+                    'submittedAt': it.get('submittedAt') or up.get('updatedAt') or nowt,
+                    'error': '', 'retryable': False,
+                    'recoveredFromUploadLog': True,
+                    'keepReason': it.get('keepReason')
+                                  or '从上传日志补回投稿结果，本地成品未自动删除',
+                })
+                self.log('队列条目 %s 其实已经投稿成功（aid=%s），补成 done 而不是标红',
+                         it['id'], up.get('aid'))
+                self.event('published', '按上传日志补回一条已投稿记录：%s' % (
+                    it.get('title') or it['id']), {'itemId': it['id'], 'aid': up.get('aid')})
+                continue
             touched = up.get('updatedAt') or it.get('createdAt') or 0
             if nowt - touched < stale_after:
                 continue
@@ -580,6 +849,9 @@ class Daemon:
                 'status': 'failed',
                 'error': '上传进程已退出（可能重启过），点「重试失败」重新上传',
                 'failedAt': nowt,
+                # 这种失败不是投稿参数的问题，文件还在、重来一次就好；
+                # 标成可重试，补投 worker 会自己捡走（有 uploadedName 的走「只提交」路径）
+                'retryable': True,
             })
             self.log('队列条目 %s 僵死已置为失败（%d 分钟没进度）', it['id'],
                      stale_after // 60)

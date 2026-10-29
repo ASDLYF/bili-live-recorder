@@ -18,11 +18,18 @@
         danmaku.xml / danmaku.ass
         run.log
 """
+import contextlib
+import json
 import os
 import threading
 import time
 
-from .util import ensure_dir, now, read_json, write_json
+from .util import ensure_dir, now, pid_alive, read_json, write_json
+
+try:
+    import fcntl        # macOS / Linux：跨进程的排他文件锁
+except Exception:       # Windows 没有 fcntl，退化成只靠线程锁（同机多进程仍会打架）
+    fcntl = None
 
 DEFAULT_SETTINGS = {
     # 监控
@@ -62,6 +69,11 @@ DEFAULT_SETTINGS = {
     'deleteWaitReview': True,            # 等审核通过再删；被驳回就不删
     'reviewWaitSeconds': 900,            # 等审核最多多久（超时先不删）
     'publishConcurrency': 1,
+    # 失败重投 / 频率退避（B 站「提交稿件」是账号级限流，21070 就是它）
+    'publishRetrySeconds': 90,     # 扫队列里 pending/failed 的间隔
+    'publishCooldownBase': 60,     # 撞 21070 后第一次冷却多少秒，之后每次翻倍
+    'publishCooldownMax': 1800,    # 冷却上限（30 分钟），再撞也不会超过它
+    'publishRetryGroups': 3,       # 每轮最多投几组（一份稿件=一组），避免一口气撞满
     # 每个 UP 主的目标 B 站合集：{"<mid>": {"id": 9135411, "title": "路演"}}
     'seasonMap': {},
 }
@@ -194,40 +206,98 @@ class Store:
     # ------------------------------------------------------------ queue
 
     def queue(self):
-        return read_json(os.path.join(self.root, 'queue.json'), {'items': []}) or {'items': []}
+        """读队列。
+
+        **绝不能**用 read_json 的默认值兜底：读失败返回 {'items': []} 之后，
+        queue_update/queue_add 会把这个空对象原样写回文件 —— 一次读错误就把整个
+        队列清空了（丢更新 + 空态覆盖，审计里真出现过 28 条一次性消失）。
+        所以这里读失败先退到 .bak，实在没有才返回空队列，并且「读失败」要让
+        调用方知道 —— 写操作靠 _queue_writable() 判断要不要动手。
+        """
+        path = os.path.join(self.root, 'queue.json')
+        try:
+            with open(path, encoding='utf-8') as f:
+                data = json.load(f)
+            if isinstance(data, dict) and isinstance(data.get('items'), list):
+                return data
+        except FileNotFoundError:
+            return {'items': []}
+        except Exception:
+            pass
+        bak = read_json(path + '.bak', None)
+        if isinstance(bak, dict) and isinstance(bak.get('items'), list):
+            return bak
+        return {'items': []}
+
+    @contextlib.contextmanager
+    def queue_lock(self):
+        """队列的跨进程排他锁。
+
+        daemon 和命令行/面板是**两个进程**，都在做「读 queue.json → 改一条 → 写回」，
+        没有锁时两次改动会互相覆盖（后写的赢），面板删条目和 daemon 记上传进度
+        撞在一起时尤其容易丢。flock 是 OS 级锁，比自旋标记文件稳。
+        没有 fcntl 的平台自动退化成「只在进程内串行」，行为跟改之前一致。
+        """
+        path = os.path.join(self.root, 'queue.lock')
+        handle = None
+        try:
+            handle = open(path, 'a+')
+        except Exception:
+            handle = None
+        try:
+            if handle is not None and fcntl is not None:
+                try:
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+                except Exception:
+                    pass
+            yield
+        finally:
+            if handle is not None:
+                try:
+                    if fcntl is not None:
+                        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
+                except Exception:
+                    pass
+                try:
+                    handle.close()
+                except Exception:
+                    pass
 
     def save_queue(self, data):
         with self._lock:
-            write_json(os.path.join(self.root, 'queue.json'), data)
+            with self.queue_lock():
+                write_json(os.path.join(self.root, 'queue.json'), data)
 
     def queue_add(self, items):
         with self._lock:
-            data = self.queue()
-            seq = data.get('seq') or 0
-            added = []
-            for it in items:
-                seq += 1
-                it = dict(it)
-                it['id'] = 'p%05d' % seq
-                it.setdefault('status', 'pending')
-                it.setdefault('createdAt', now())
-                data['items'].append(it)
-                added.append(it)
-            data['seq'] = seq
-            write_json(os.path.join(self.root, 'queue.json'), data)
-            return added
+            with self.queue_lock():
+                data = self.queue()
+                seq = data.get('seq') or 0
+                added = []
+                for it in items:
+                    seq += 1
+                    it = dict(it)
+                    it['id'] = 'p%05d' % seq
+                    it.setdefault('status', 'pending')
+                    it.setdefault('createdAt', now())
+                    data['items'].append(it)
+                    added.append(it)
+                data['seq'] = seq
+                write_json(os.path.join(self.root, 'queue.json'), data)
+                return added
 
     def queue_update(self, item_id, patch):
         with self._lock:
-            data = self.queue()
-            hit = None
-            for it in data.get('items') or []:
-                if it.get('id') == item_id:
-                    it.update(patch)
-                    hit = it
-                    break
-            write_json(os.path.join(self.root, 'queue.json'), data)
-            return hit
+            with self.queue_lock():
+                data = self.queue()
+                hit = None
+                for it in data.get('items') or []:
+                    if it.get('id') == item_id:
+                        it.update(patch)
+                        hit = it
+                        break
+                write_json(os.path.join(self.root, 'queue.json'), data)
+                return hit
 
     def queue_items(self, statuses=None):
         items = self.queue().get('items') or []
@@ -251,6 +321,73 @@ class Store:
             cur['updatedAt'] = now()
             write_json(self.upload_path(item_id), cur)
             return cur
+
+    # ------------------------------------------------------------ 投稿互斥锁
+
+    def publish_lock_path(self):
+        return os.path.join(self.root, 'publish.lock')
+
+    def acquire_publish_lock(self):
+        """跨进程的「正在投稿」锁。
+
+        daemon 里三个 worker（rolling / catchup / retry）之间已经有线程锁，
+        但用户在面板上点「重试」、或者命令行 `queue publish` 是**另一个进程**：
+        两边同时提交稿件只会把 B 站的频率限制越撞越严（21070 的冷却窗口会被叠长）。
+        所以真正的互斥放在这条链路的入口 publish.publish_items 里。
+
+        判活用 pid_alive：进程被强杀留下的锁文件不该把投稿永久堵死；
+        只要原来的进程还活着就不夺锁，不管它跑了多久（大文件上传可能要几十分钟）。
+        """
+        path = self.publish_lock_path()
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+            os.write(fd, str(os.getpid()).encode())
+            os.close(fd)
+            return True
+        except FileExistsError:
+            holder = 0
+            try:
+                with open(path, encoding='utf-8') as f:
+                    holder = int(f.read().strip() or 0)
+            except Exception:
+                holder = 0
+            # 自己已经持有：不再返回成功，否则两次 release 会把锁提前释放掉，
+            # 后面的投稿就裸奔了（daemon 里有线程锁兜着，但这里也要自洽）
+            if holder and holder == os.getpid():
+                return False
+            if holder and pid_alive(holder):
+                return False
+            # 持有者已经死了（或文件是空的）：这是残留锁，清掉重来
+            try:
+                os.remove(path)
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                os.write(fd, str(os.getpid()).encode())
+                os.close(fd)
+                return True
+            except Exception:
+                return False
+        except Exception:
+            # 锁文件本身开不出来（权限/磁盘）：宁可放行也不要卡住投稿
+            return True
+
+    def release_publish_lock(self):
+        path = self.publish_lock_path()
+        try:
+            if not os.path.exists(path):
+                return
+            holder = 0
+            try:
+                with open(path, encoding='utf-8') as f:
+                    holder = int(f.read().strip() or 0)
+            except Exception:
+                holder = 0
+            # 只删自己写的锁：别把别人（另一个进程）的锁当成自己的删掉。
+            # 读到空文件（对方刚 O_EXCL 建好还没写 pid）时也不能删，宁可留下，
+            # 下次 acquire 会因为「持有者 pid=0 不存活」自己清掉。
+            if holder == os.getpid():
+                os.remove(path)
+        except Exception:
+            pass
 
     # ------------------------------------------------------------ daemon
 

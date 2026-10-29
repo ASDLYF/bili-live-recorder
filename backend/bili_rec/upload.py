@@ -42,8 +42,53 @@ TID_LIST = [
 ]
 
 
+# ---------------------------------------------------------------- 可重试错误识别
+#
+# B 站「提交稿件」这一步的限流是**账号级**的，跟视频大小、分片多少都没关系，
+# 最典型的就是 21070「您投稿的频率过快，请稍等30秒」。这种错不是我们的参数写错了，
+# 隔几十秒到几分钟重提交就能过；以前一律当终态失败（status=failed 就再没人管），
+# 于是队列里 pending 十几条、failed 一条，全躺在那里等人工点。
+# 所以这里把「短时风控类」的错误单独标出来，让上层能做退避重试。
+RETRYABLE_CODES = {
+    21070,   # 投稿频率过快（实测连续投第 3 条以后必然出现）
+    -412,    # 请求被 B 站盾拦截（风控，通常等一会儿就恢复）
+    -352,    # 风控校验失败
+    -509,    # 请求过于频繁
+}
+# preupload 阶段的 HTTP 状态：403/406/412/418/429 都是盾在拦，5xx 是 B 站自己抽风。
+RETRYABLE_HTTP = {403, 406, 412, 418, 429, 500, 502, 503, 504}
+# 21070 时 B 站嘴上说「稍等30秒」，但连续投稿时阈值会往上叠，30 秒常常不够；
+# 这里只作为「最小等待」返回，真正的节奏交给 daemon 的全局指数退避（60s 起翻倍）。
+RETRY_AFTER_21070 = 30
+
+
+def _as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 class UploadError(RuntimeError):
-    pass
+    """上传/投稿链路错误。
+
+    比普通异常多带三个字段：
+      retryable   —— True 表示「等一会儿再来就过了」（风控/限流/服务端抽风），
+                     上层据此决定是自动重试还是当终态失败。
+      retry_after —— 建议的最小等待秒数（21070 时是 30）。
+      code        —— B 站返回的 code，便于上层/界面分类展示。
+    """
+
+    def __init__(self, message, retryable=False, retry_after=0, code=None):
+        super().__init__(message)
+        self.retryable = bool(retryable)
+        self.retry_after = int(retry_after or 0)
+        self.code = code
+
+
+def is_retryable(exc):
+    """上层判断异常值不值得重试，不用自己去摸属性。"""
+    return bool(getattr(exc, 'retryable', False))
 
 
 def _csrf(cookie):
@@ -62,6 +107,7 @@ def preupload(cookie, filename, size):
                   name=filename, size=int(size))
     url = '%s/preupload?%s' % (MEMBER, urllib.parse.urlencode(params))
     last = ''
+    retryable = False
     for attempt in range(5):
         status, raw = httpc.request('GET', url, headers=_member_headers(cookie),
                                     cookie=cookie, timeout=40, retries=0)
@@ -72,10 +118,21 @@ def preupload(cookie, filename, size):
                 raise UploadError('preupload 返回异常（HTTP %s）：%s' % (status, raw[:200]))
             if data.get('chunk_size'):
                 return data
-            raise UploadError('preupload 被拒：%s' % (data.get('message') or data))
+            # 200 但没给 chunk_size：B 站用业务 code 表达风控。
+            # 601 是「账号未实名/受限」这类需要人工处理，但实测连投时也会随短时风控出现，
+            # 所以和 RETRYABLE_CODES 一起判为可重试，由退避去拉开间隔。
+            code = _as_int(data.get('code'))
+            retryable = code in RETRYABLE_CODES or code in (601, -601)
+            raise UploadError('preupload 被拒：%s' % (data.get('message') or data),
+                              retryable=retryable, retry_after=RETRY_AFTER_21070,
+                              code=code)
         last = 'HTTP %s' % status
-        time.sleep(2.0 * (attempt + 1))   # 403/406 多为短时风控
-    raise UploadError('preupload 失败（%s），可能是风控限流，稍后再试' % last)
+        # 403/406 多为短时风控：这些状态自己要重试几次，重试完还是不行的话
+        # 交给上层做分钟级退避，而不是直接把这批条目判死。
+        retryable = retryable or status in RETRYABLE_HTTP
+        time.sleep(2.0 * (attempt + 1))
+    raise UploadError('preupload 失败（%s），可能是风控限流，稍后再试' % last,
+                      retryable=retryable, retry_after=RETRY_AFTER_21070)
 
 
 def _base_url(pre):
@@ -326,10 +383,19 @@ def submit(cookie, meta):
     try:
         data = json.loads(raw.decode('utf-8', 'replace'))
     except Exception:
-        raise UploadError('投稿返回异常（HTTP %s）：%s' % (status, raw[:300]))
-    if data.get('code') != 0:
-        raise UploadError('投稿失败（code=%s）：%s' % (
-            data.get('code'), data.get('message') or data.get('msg') or ''))
+        # 拿到的是 HTML/空 body（盾或网关抽风）：按 HTTP 状态判可不可重试
+        raise UploadError('投稿返回异常（HTTP %s）：%s' % (status, raw[:300]),
+                          retryable=status in RETRYABLE_HTTP)
+    code = _as_int(data.get('code'))
+    if code != 0:
+        msg = data.get('message') or data.get('msg') or ''
+        # 21070 这类是账号级频率限制：标成可重试，让上层做指数退避，
+        # 绝不能像以前那样直接把这组条目写成 failed 就再也不管。
+        retryable = code in RETRYABLE_CODES
+        raise UploadError('投稿失败（code=%s）：%s' % (data.get('code'), msg),
+                          retryable=retryable,
+                          retry_after=RETRY_AFTER_21070 if retryable else 0,
+                          code=code)
     d = data.get('data') or {}
     return {'aid': d.get('aid'), 'bvid': d.get('bvid'), 'raw': d,
             'visibilityApplied': visibility}
