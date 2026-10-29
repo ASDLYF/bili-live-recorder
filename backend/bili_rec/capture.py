@@ -161,6 +161,7 @@ class Capture:
         self._stream_cache = None
         self._stream_cache_at = 0.0
         self._raw_last = {}     # 虎牙去重用：每个轨最近写过的绝对时间戳（ms）
+        self._drop_video_until_idr = False   # 丢过 IDR 之后，P 帧要一直丢到下一个 IDR
 
     # ------------------------------------------------------------ 取流缓存
 
@@ -348,11 +349,27 @@ class Capture:
 
                 if self.platform == platforms.HUYA and tag_type in (8, 9):
                     # 虎牙每次重连给的是「当前 GOP 起点的快照」，边缘节点还会重放同一段。
-                    # 用绝对时间戳做闸门：不比上一段尾帧新的 tag 一律丢弃，否则画面会重复卡顿。
+                    # 用绝对时间戳做闸门丢掉重放的部分 —— 但必须按 GOP 对齐：
+                    # 一旦丢掉某个 IDR，它后面的 P 帧就没有参考帧了，硬接上去必花屏
+                    # （实测表现：三格重复 + 马赛克 + illegal short term buffer state）。
                     raw_ms = (int(ext_ts) << 24) | int(raw_ts)
                     prev = self._raw_last.get(tag_type)
-                    if prev is not None and raw_ms <= prev:
-                        continue
+                    is_seq = (tag_type == TAG_VIDEO and len(payload) >= 2 and payload[1] == 0)
+                    is_idr = (tag_type == TAG_VIDEO and len(payload) > 0 and (payload[0] >> 4) == 1)
+                    if is_seq:
+                        pass                       # 编解码头永远保留，丢了整段解不出来
+                    elif tag_type == TAG_VIDEO:
+                        if self._drop_video_until_idr:
+                            if is_idr and (prev is None or raw_ms > prev):
+                                self._drop_video_until_idr = False
+                            else:
+                                continue           # 还在等新的 IDR，P 帧继续丢
+                        if prev is not None and raw_ms <= prev:
+                            if is_idr:
+                                self._drop_video_until_idr = True
+                            continue
+                    elif prev is not None and raw_ms <= prev:
+                        continue                       # 音频帧互不依赖，重复的直接丢
                     self._raw_last[tag_type] = raw_ms
                 self._sink.write_tag(tag_type, data_size, raw_ts, ext_ts, stream_id, payload)
                 self._total_bytes += 11 + data_size + 4
