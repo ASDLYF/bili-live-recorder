@@ -257,6 +257,8 @@ function buildData(paths, deps) {
   const upsRaw = (readJson(join(paths.workRoot, 'ups.json'), { items: [] }) || {}).items || [];
   const ups = upsRaw.map((u) => ({
     mid: String(u.mid || ''),
+    // 平台要透传给前端：少了这个字段，虎牙主播在面板上会被当成 B 站显示
+    platform: u.platform || 'bili',
     uname: u.uname || '',
     face: u.face || '',
     roomId: u.roomId || 0,

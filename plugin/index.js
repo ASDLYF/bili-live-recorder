@@ -445,7 +445,8 @@ export function apply(ctx, config = {}) {
             : u.live
               ? '直播中（未在录）'
               : '未开播';
-          return `    ${u.uname || '?'}（${u.mid}，房间 ${u.roomId || '?'}）${state}`;
+          const plat = (u.platform || 'bili') === 'huya' ? '虎牙' : 'B站';
+          return `    ${u.uname || '?'}［${plat}］（${u.mid}，房间 ${u.roomId || '?'}）${state}`;
         }),
         `  待发布队列：${Object.entries(v.queueCounts || {}).map(([k, c]) => `${k} ${c}`).join(' / ') || '空'}`,
       ];
@@ -462,6 +463,7 @@ export function apply(ctx, config = {}) {
         cookie: json.cookie,
         ups: (json.ups || []).map((u) => ({
           mid: u.mid,
+          platform: u.platform || 'bili',
           uname: u.uname,
           roomId: u.roomId,
           live: u.live,
