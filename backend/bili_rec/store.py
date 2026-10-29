@@ -327,6 +327,10 @@ class Store:
     def publish_lock_path(self):
         return os.path.join(self.root, 'publish.lock')
 
+    # 投稿锁的年龄上限：持有者 pid 还活着（甚至是自己）但锁超过这么久没动过，
+    # 就按僵尸锁回收。单条稿件上传 + 提交正常在 10 分钟内，20 分钟足够富余。
+    STALE_LOCK_SEC = 1200
+
     def acquire_publish_lock(self):
         """跨进程的「正在投稿」锁。
 
@@ -354,7 +358,25 @@ class Store:
             # 自己已经持有：不再返回成功，否则两次 release 会把锁提前释放掉，
             # 后面的投稿就裸奔了（daemon 里有线程锁兜着，但这里也要自洽）
             if holder and holder == os.getpid():
-                return False
+                # 同一个 pid 还拿着锁：正常情况只可能是「本进程此刻真在投」。
+                # 但上传线程要是卡在 SSL 读（B 站 CDN 几十秒不响应、socket 又没超时），
+                # 这把锁会一直不释放，daemon 里所有投稿从此静默跳过 —— 2026-10-29 就是这么
+                # 堆了 9 条稿件。所以给锁加年龄上限：超过 STALE_LOCK_SEC 就当僵尸回收。
+                try:
+                    age = time.time() - os.stat(path).st_mtime
+                except Exception:
+                    age = 0
+                if age < self.STALE_LOCK_SEC:
+                    return False
+                # 落到这里 = 僵尸锁，往下走「清掉重来」
+                try:
+                    os.remove(path)
+                    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_RDWR)
+                    os.write(fd, str(os.getpid()).encode())
+                    os.close(fd)
+                    return True
+                except Exception:
+                    return False
             if holder and pid_alive(holder):
                 return False
             # 持有者已经死了（或文件是空的）：这是残留锁，清掉重来

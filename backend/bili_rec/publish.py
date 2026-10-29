@@ -29,9 +29,64 @@ def publish_items(store, settings, cookie, item_ids, log, delete_local=None):
                 'error': '另一个投稿进程正在提交稿件，本次跳过',
                 'done': [], 'failed': []}
     try:
-        return _publish_items(store, settings, cookie, item_ids, log, delete_local)
+        out = _publish_items(store, settings, cookie, item_ids, log, delete_local)
     finally:
         store.release_publish_lock()
+    # 锁已经放掉，才去慢慢跟审核、删本地。这一步最长要等 reviewWaitSeconds，
+    # 占着闸门就会把队列里剩下的条目全堵在外面 —— 以前「队列一直不自动发布」就是这个。
+    try:
+        _post_review(store, settings, cookie, out.get('reviews') or [], log)
+    except Exception as e:
+        log('审核跟进异常（不影响本次投稿结果）：%s', e)
+    return out
+
+
+def _post_review(store, settings, cookie, reviews, log):
+    """投稿成功之后的慢活：等审核出状态 → 通过才删本地成品/会话目录。
+
+    必须在 publish.lock 之外跑：审核是 B 站侧的排队，等它跟抢投稿频率限制无关，
+    但只要它还握着锁，其它条目就连上传的机会都没有。
+    """
+    for rev in reviews or []:
+        aid = rev.get('aid')
+        ids = rev.get('items') or []
+        if not aid or not ids:
+            continue
+        by_id = {i['id']: i for i in (store.queue().get('items') or [])}
+        items = [by_id[i] for i in ids if i in by_id]
+        if not items:
+            continue
+        review = {'ok': True, 'state': None, 'reason': '未等待审核'}
+        if settings.get('deleteWaitReview'):
+            try:
+                review = up.wait_archive_passed(
+                    cookie, aid, log=log,
+                    timeout_sec=int(settings.get('reviewWaitSeconds') or 900))
+            except Exception as e:
+                review = {'ok': False, 'state': None, 'reason': '查询审核状态失败：%s' % e}
+            log('审核结论：%s（state=%s）', review.get('reason'), review.get('state'))
+        if not review.get('ok'):
+            for it in items:
+                store.queue_update(it['id'], {
+                    'keepReason': '未等到审核通过，本地文件已保留：%s' % review.get('reason')})
+            continue
+        for it in items:
+            try:
+                if it.get('file') and os.path.exists(it['file']):
+                    os.remove(it['file'])
+                    log('已删除本地成品：%s', os.path.basename(it['file']))
+                    store.queue_update(it['id'], {'fileDeleted': True})
+            except Exception as e:
+                log('删本地成品失败：%s', e)
+        if settings.get('deleteSessionAfterPublish'):
+            for sid in {it.get('sessionId') for it in items if it.get('sessionId')}:
+                try:
+                    d = store.session_dir(sid)
+                    if os.path.isdir(d):
+                        shutil.rmtree(d, ignore_errors=True)
+                        log('已删除会话目录：%s', sid)
+                except Exception as e:
+                    log('删会话目录失败：%s', e)
 
 
 def _publish_items(store, settings, cookie, item_ids, log, delete_local=None):
@@ -83,6 +138,10 @@ def _publish_items(store, settings, cookie, item_ids, log, delete_local=None):
 
 def _publish_group(store, settings, cookie, items, log, delete_local):
     done, failed = [], []
+    # 审核跟进（等 state 变 -30/0 再删本地）挪到锁外做：见 publish_items / _post_review。
+    # 以前它就在上传提交之后、锁还没放的时候跑，最长要等 reviewWaitSeconds（默认 900 秒），
+    # 这十几分钟里所有 worker 都撞 publish.lock 被拒，面板上看着就是「队列卡住不动」。
+    reviews = []
     uploaded = []
     first = items[0]
     retryable = False
@@ -255,38 +314,11 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
             store.set_upload_status(it['id'], {'phase': 'done', 'percent': 100,
                                                'note': '已投稿', 'aid': aid, 'bvid': bvid})
             done.append(it['id'])
-        # 删除本地：默认「等审核通过再删」。投稿接口返回 0 只代表**已提交**，
-        # 稿件随后进审核队列，可能被打回；打回就保留源文件，方便重投。
-        review = {'ok': True, 'state': None, 'reason': '未等待审核'}
+        # 删除本地 / 等审核通过 全部挪到锁外（_post_review）：
+        # 投稿接口返回 0 只代表**已提交**，稿件随后进审核队列，可能要十几分钟才出状态。
+        # 那段时间占着 publish.lock，后面的条目一条都投不出去，队列就堆住了。
         if delete_local and aid:
-            if settings.get('deleteWaitReview'):
-                review = up.wait_archive_passed(
-                    cookie, aid, log=log,
-                    timeout_sec=int(settings.get('reviewWaitSeconds') or 900))
-                log('审核结论：%s（state=%s）', review.get('reason'), review.get('state'))
-            if review.get('ok'):
-                for it in items:
-                    try:
-                        if it.get('file') and os.path.exists(it['file']):
-                            os.remove(it['file'])
-                            log('已删除本地成品：%s', os.path.basename(it['file']))
-                            store.queue_update(it['id'], {'fileDeleted': True})
-                    except Exception as e:
-                        log('删本地成品失败：%s', e)
-                if settings.get('deleteSessionAfterPublish'):
-                    sess_ids = {it.get('sessionId') for it in items if it.get('sessionId')}
-                    for sid in sess_ids:
-                        try:
-                            d = store.session_dir(sid)
-                            if os.path.isdir(d):
-                                shutil.rmtree(d, ignore_errors=True)
-                                log('已删除会话目录：%s', sid)
-                        except Exception as e:
-                            log('删会话目录失败：%s', e)
-            else:
-                for it in items:
-                    store.queue_update(it['id'], {
-                        'keepReason': '未通过审核，本地文件已保留：%s' % review.get('reason')})
+            reviews.append({'aid': aid, 'items': [it['id'] for it in items]})
     except Exception as e:
         msg = str(e)
         # 可重试 = 风控/限流这类「等一会儿就过」的错（upload.RetryableError 的 retryable 字段）。
@@ -311,4 +343,5 @@ def _publish_group(store, settings, cookie, items, log, delete_local):
                 'phase': 'failed', 'note': msg,
                 'retryable': retryable, 'attempts': attempts})
             failed.append(it['id'])
-    return {'done': done, 'failed': failed, 'retryable': retryable}
+    return {'done': done, 'failed': failed, 'retryable': retryable,
+            'reviews': reviews}
