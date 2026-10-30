@@ -512,7 +512,8 @@ class Daemon:
         if it.get('retryable') is True:
             return True
         err = it.get('error') or ''
-        if '21070' in err or '频率过快' in err or '上传进程已退出' in err:
+        if ('21070' in err or '137022' in err or '频率过快' in err
+                or '过于频繁' in err or '上传进程已退出' in err):
             return True
         return int(it.get('attempts') or 0) < 2
 
