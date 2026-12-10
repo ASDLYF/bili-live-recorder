@@ -661,6 +661,55 @@ export function apply(ctx, config = {}) {
   });
 
   define({
+    name: 'bili_live_quark',
+    description:
+      '夸克网盘（发布目标）：check 检查凭据并列出根目录；dirs 列出某目录下的子文件夹（fid 留空=根目录）；resolve 解析或创建目录（path=/A/B，返回 fid）；save-cookie 保存整行 cookie。',
+    parameters: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['check', 'dirs', 'resolve', 'save-cookie'] },
+        fid: { type: 'string', description: '目录 fid（dirs 用，留空=根目录）' },
+        path: { type: 'string', description: '目录路径，如 /直播小助手录播' },
+        cookie: { type: 'string', description: 'save-cookie 时的整行 cookie（必须含 __puus）' },
+      },
+      required: ['action'],
+      additionalProperties: false,
+    },
+    output: genericOutput((_a, v) => {
+      if (!v) return block('夸克操作无返回');
+      if (v.ok === false) return block(`夸克操作失败：${v.error || '未知错误'}`);
+      if (Array.isArray(v.dirs)) {
+        if (!v.dirs.length) return block('该目录下没有子文件夹');
+        return block(['子文件夹：', ...v.dirs.map((d) => `  ${d.name}　fid=${d.fid}`)].join('\n'));
+      }
+      if (Array.isArray(v.roots)) {
+        const head = `夸克凭据有效${v.account && v.account.nickname ? `（${v.account.nickname}）` : ''}`;
+        return block([head, '根目录：', ...v.roots.map((d) => `  ${d.name}　fid=${d.fid}`)].join('\n'));
+      }
+      if (v.fid) return block(`目录已就绪：${v.path || '/'}\nfid=${v.fid}${(v.created || []).length ? `\n新建：${v.created.join('/')}` : ''}`);
+      if (v.path) return block(`已保存夸克 cookie：${v.path}`);
+      return block(JSON.stringify(v));
+    }),
+    async execute(args) {
+      const a = (args && args.action) || 'check';
+      if (a === 'save-cookie') {
+        const r = await backend(['quark', 'save-cookie', '--cookie', String((args && args.cookie) || '')]);
+        return r.json;
+      }
+      if (a === 'dirs') {
+        const r = await backend(['quark', 'dirs', '--fid', String((args && args.fid) || '')]);
+        return r.json;
+      }
+      if (a === 'resolve') {
+        const r = await backend(['quark', 'resolve', '--path', String((args && args.path) || '')]);
+        return r.json;
+      }
+      const r = await backend(['quark', 'check']);
+      return r.json;
+    },
+  });
+
+  define({
     name: 'bili_live_settings',
     description:
       '读写直播小助手设置（不传 patch 就是读）。可改：partSeconds 分P时长秒、maxQn 清晰度、huyaQuality 虎牙录完降档（原画/1080p/720p/480p）、preferCodec、pollSeconds、titleTemplate、descTemplate、tid 分区、tags、visibility（private 仅自己可见/public/scheduled）、autoPublish、deleteLocalAfterPublish 等。',

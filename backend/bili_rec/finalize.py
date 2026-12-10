@@ -166,7 +166,13 @@ def remux(ffmpeg, src, dst, log=None, quality=''):
         except Exception:
             pass
     p = run([ffmpeg, '-y', '-hide_banner', '-loglevel', 'error',
-             '-i', src, '-map', '0:v:0', '-map', '0:a:0?', '-c', 'copy',
+             '-i', src, '-map', '0:v:0', '-map', '0:a:0?',
+             # 视频原样搬（无损），音频必须重编码：FLV 的时间戳是整数毫秒，
+             # AAC 每帧 23.2ms 被量化成 23/24 交替，-c copy 会把这份误差原封不动
+             # 带进 mp4，长场次累积下来就是音画不同步。重编码 + aresample async
+             # 让音频严格贴着视频时基走。
+             '-c:v', 'copy', '-c:a', 'aac', '-b:a', '128k', '-ar', '48000',
+             '-af', 'aresample=async=1:first_pts=0',
              '-movflags', '+faststart', '-f', 'mp4', tmp], timeout=6 * 3600, log=log)
     if p.returncode != 0 or not os.path.exists(tmp) or os.path.getsize(tmp) < 1024:
         # 有些流的首帧没有关键帧，重试时补一个空包解码时间基准
@@ -239,14 +245,27 @@ def finalize_session(store, session, settings, log, ffmpeg='', ffprobe='',
     uname = data.get('uname') or ('UP%s' % data.get('mid'))
     live_title = (data.get('title') or '').strip() or '直播'
     _plat = data.get('platform') or 'bili'
-    room_url = ('https://www.huya.com/%s' % data.get('roomId')) if _plat == 'huya' \
-        else ('https://live.bilibili.com/%s' % data.get('roomId'))
+    if _plat == 'huya':
+        room_url = 'https://www.huya.com/%s' % data.get('roomId')
+    elif _plat == 'douyin':
+        room_url = 'https://live.douyin.com/%s' % data.get('roomId')
+    else:
+        room_url = 'https://live.bilibili.com/%s' % data.get('roomId')
     multi = len(parts) > 1
     items = []
 
     for part in parts:
         src = part.get('file') or ''
         if not src or not os.path.exists(src):
+            # 以前这里是静默 continue：原始文件没了 → items 为空 → 调用方把
+            # 这个分P 标成 published/empty，从此再也不会有人碰它。实测代价是
+            # 一场直播的偶数分P 全丢（2026-12-07 不二丸叽 P2/P4/P6）。
+            # 现在明确记账，并且**不**当成「已发布」。
+            log('分P%s 原始文件不存在，跳过（标记 raw_missing，不当作已发布）：%s',
+                part.get('index'), src or '(空路径)')
+            session.update_part(part['index'], {'status': 'raw_missing',
+                                                'skipReason': 'raw_missing',
+                                                'bytes': part.get('bytes') or 0})
             continue
         dst = os.path.join(session.dir, 'part-%03d.mp4' % int(part['index']))
         info = {}
@@ -262,7 +281,12 @@ def finalize_session(store, session, settings, log, ffmpeg='', ffprobe='',
                 # 兜底：断流留下的时间戳跳变会让 B 站转码失败（state=-16），
                 # 录到一半就断了的历史文件尤其常见。
                 try:
-                    fixed = tsfix.flatten_if_needed(ffmpeg, ffprobe, dst, log=log)
+                    # tsfix 是为 B 站转码准备的（B 站会因为 PTS 跳变判 -16 转码失败）。
+                    # 传到夸克这种不转码的网盘完全不需要它，而它一旦 bsf 失败就会回退到
+                    # 全片 libx264 重编码 —— 2.5GB 的片子能卡两三个小时。默认关掉。
+                    fixed = 0
+                    if (settings or {}).get('fixTimestampsToBili'):
+                        fixed = tsfix.flatten_if_needed(ffmpeg, ffprobe, dst, log=log)
                     if fixed:
                         log('分P%d 修掉 %d 处时间戳跳变', part['index'], fixed)
                 except Exception as e:
@@ -272,6 +296,19 @@ def finalize_session(store, session, settings, log, ffmpeg='', ffprobe='',
                 log('分P%d 转封装失败：%s', part['index'], e)
                 continue
         duration = float(info.get('duration') or (part.get('durationMs') or 0) / 1000.0)
+        # 自检：虎牙每次重连会甩出 4~5 秒的假空洞，录制端如果没压平，
+        # 容器时长会被吹到墙钟的 1.2~2.9 倍，这种片子音画必然错位。
+        # 宁可不发，也别让用户白下一堆废片。
+        _wall = float(part.get('durationMs') or 0) / 1000.0
+        if _wall > 120 and duration > _wall * 1.15:
+            log('分P%d 时长异常：容器 %.0fs vs 墙钟 %.0fs（%.2f 倍），标记 suspect 不发布',
+                part['index'], duration, _wall, duration / _wall)
+            session.update_part(part['index'], {
+                'status': 'suspect',
+                'wallSec': round(_wall, 1),
+                'durationSec': round(duration, 1),
+            })
+            continue
         if duration < 5:
             # 太短的分段不投稿，但也不能把 mp4 留在盘上变成「隐形占用」：
             # 这种文件既不在队列里、用户也没法从面板删，只能悄悄吃磁盘。
@@ -331,7 +368,9 @@ def finalize_session(store, session, settings, log, ffmpeg='', ffprobe='',
         items.append(item)
         done.append(part['index'])
 
-        if not settings.get('keepRawFlv'):
+        # 只删真正的原始流。以前无条件删 part['file']，一旦 meta 里的 file
+        # 已经指向转好的 mp4（补转历史会话时就会这样），就会把成品一起删掉。
+        if not settings.get('keepRawFlv') and str(src).lower().endswith('.flv'):
             try:
                 os.remove(src)
                 log('已删除原始 FLV：%s', os.path.basename(src))

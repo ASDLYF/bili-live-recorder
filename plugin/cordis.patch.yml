@@ -1,12 +1,12 @@
-﻿- insert:
+- insert:
     - id: bili-live
       name: 'bili-live'
       config:
-        scriptDir: '<你的后端目录>'
-        workRoot: ''
+        scriptDir: '/Users/yufanli/DSH_workspace/bili-live-recorder/backend'
+        workRoot: '/Users/yufanli/DSH_workspace/bili-live-recorder/_bili_live_work'
         pythonPath: ''
-        ffmpegPath: '<新版 ffmpeg 目录>\ffmpeg.exe'
-        ffprobePath: '<新版 ffmpeg 目录>\ffprobe.exe'
+        ffmpegPath: '/opt/homebrew/bin/ffmpeg'
+        ffprobePath: '/opt/homebrew/bin/ffprobe'
         cookieFile: ''
         autoStartDaemon: true
         startGraceMs: 2500

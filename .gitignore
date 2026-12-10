@@ -9,3 +9,4 @@ dist/
 bili_cookie.txt
 quark_cookie.txt
 node_modules/
+.DS_Store

@@ -37,6 +37,11 @@ DEFAULT_SETTINGS = {
     'maxQn': 10000,                # 取流清晰度上限（10000=原画，20000=4K）
     'preferCodec': 'avc',          # avc=兼容性最好（推荐）/ hevc=仅在需要 4K 时用
     'partSeconds': 7200,           # 每 2 小时一个分P
+    # 下播判定：连续 N 次取不到流才算真的下播（单次失败只记日志）。
+    # 直播平台的 playurl 偶尔会单次回 live_status=0 / 空地址，一次就收工会把一场
+    # 直播切成两段，还会让 fans 看到「刚开播就结束」的碎片录播。
+    'offlineHits': 3,              # 连续几次拿不到流才判定下播
+    'offlineCheckSec': 10,         # 每次判定之间的间隔（秒）
     # 录制后处理
     'recordRoot': '',              # 录制目录；留空 = workRoot/sessions
     'danmaku': True,               # 录弹幕
@@ -74,6 +79,10 @@ DEFAULT_SETTINGS = {
     'publishCooldownBase': 60,     # 撞 21070 后第一次冷却多少秒，之后每次翻倍
     'publishCooldownMax': 1800,    # 冷却上限（30 分钟），再撞也不会超过它
     'publishRetryGroups': 3,       # 每轮最多投几组（一份稿件=一组），避免一口气撞满
+    # 发布目标：bili = 投稿 B 站 / quark = 上传夸克网盘
+    'publishTarget': 'quark',
+    'quarkDirPath': '',            # 夸克目标目录（/ 分隔，不存在会自动创建）
+    'quarkDirName': '',            # 仅用于前端回显
     # 每个 UP 主的目标 B 站合集：{"<mid>": {"id": 9135411, "title": "路演"}}
     'seasonMap': {},
 }
@@ -477,7 +486,17 @@ class Session:
 
     @property
     def room_id(self):
-        return int(self.data.get('roomId') or 0)
+        """直播间号。
+
+        bili / huya / douyin 是数字房间号；custom（直连 m3u8/flv/rtmp 地址）和
+        wx（视频号 liveId）存的是字符串，一律原样返回 —— 强转 int 会直接抛
+        ValueError，把整个录制线程打死在启动前。
+        """
+        v = self.data.get('roomId')
+        if isinstance(v, str):
+            v = v.strip()
+            return int(v) if v.isdigit() else v
+        return int(v or 0)
 
     def log_path(self):
         return os.path.join(self.dir, 'run.log')

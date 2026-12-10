@@ -27,7 +27,7 @@ window.__ModuleLoader__.load({
     const T = {
       panel: '直播小助手',
       title: '直播小助手',
-      intro: '监控 B站 / 虎牙 主播开播 · 自动分P录制 · 收尾后排队投稿到 B 站',
+      intro: '监控 B站 / 虎牙 / 抖音 / 视频号 / 直连地址 开播 · 自动分P录制 · 收尾后排队上传夸克网盘或投稿 B 站',
       loading: '正在读取…',
       refresh: '刷新',
       unknown: '未知',
@@ -189,7 +189,7 @@ window.__ModuleLoader__.load({
       pending: '待发布',
       running: '上传中',
       failed: '失败',
-      done: '已投稿',
+      done: '已发布',
       discarded: '已丢弃',
     };
 
@@ -204,7 +204,7 @@ window.__ModuleLoader__.load({
     const SESSION_STATE = {
       recording: '录制中',
       finalizing: '收尾中',
-      done: '已完成',
+      done: '已发布',
       failed: '失败',
     };
 
@@ -243,7 +243,10 @@ window.__ModuleLoader__.load({
     }
 
     function itemKindText(kind, it) {
-      if (kind === 'done') return '已投稿';
+      if (kind === 'done') {
+        const q = it && (it.quarkFid || it.uploadedAt);
+        return q ? '已上传' : '已投稿';
+      }
       if (kind === 'failed') return '失败';
       if (kind === 'discarded') return '已丢弃';
       if (kind === 'running') {
@@ -737,6 +740,9 @@ window.__ModuleLoader__.load({
         closeReply: Number(src.closeReply) === 1 ? 1 : 0,
         autoPublish: Boolean(src.autoPublish),
         deleteLocalAfterPublish: Boolean(src.deleteLocalAfterPublish),
+        publishTarget: src.publishTarget === 'bili' ? 'bili' : 'quark',
+        quarkDirPath: String(src.quarkDirPath || ''),
+        quarkDirName: String(src.quarkDirName || ''),
       };
     }
 
@@ -767,6 +773,9 @@ window.__ModuleLoader__.load({
         closeReply: Number(form.closeReply) ? 1 : 0,
         autoPublish: Boolean(form.autoPublish),
         deleteLocalAfterPublish: Boolean(form.deleteLocalAfterPublish),
+        publishTarget: form.publishTarget === 'bili' ? 'bili' : 'quark',
+        quarkDirPath: form.quarkDirPath,
+        quarkDirName: form.quarkDirName,
       };
     }
 
@@ -818,6 +827,13 @@ window.__ModuleLoader__.load({
       const [addMsg, setAddMsg] = React.useState('');
 
       const [cookieText, setCookieText] = React.useState('');
+      // 夸克：目录浏览（fid 栈记录当前层，根为空）+ cookie 输入
+      const [quarkDirs, setQuarkDirs] = React.useState(null);
+      const [quarkMsg, setQuarkMsg] = React.useState('');
+      const [quarkCookieText, setQuarkCookieText] = React.useState('');
+      // 视频号：独立一套输入 / 提示，别和夸克混（两个平台 cookie 互不相干）
+      const [wxCookieText, setWxCookieText] = React.useState('');
+      const [wxMsg, setWxMsg] = React.useState('');
       const [authMsg, setAuthMsg] = React.useState('');
       // 合集：账号下的合集列表按需加载（走 checkAuth，一次拿账号+合集）
       const [seasonList, setSeasonList] = React.useState(null);
@@ -909,7 +925,10 @@ window.__ModuleLoader__.load({
         }
         // 已经是 huya:xxx / bili:xxx 或贴了链接就原样交给后端自动识别；
         // 纯数字按上面选的平台补前缀，避免虎牙房间号和 B 站 UID 撞号。
-        const explicit = /^(huya|bili|bilibili)\s*:/i.test(raw) || /huya\.com|bilibili\.com/i.test(raw);
+        const explicit = /^(huya|bili|bilibili|douyin|dy|wx|weixin|custom)\s*:/i.test(raw)
+          || /huya\.com|bilibili\.com|douyin\.com|channels\.weixin\.qq\.com/i.test(raw)
+          || /^(https?:\/\/|rtmp:\/\/|rtsp:\/\/)/i.test(raw)
+          || /\.(m3u8|flv|ts)(\?|#|$)/i.test(raw);
         const target = explicit ? raw : String(addPlat || 'bili') + ':' + raw;
         setAddMsg('正在添加…');
         const r = await run('addUp', 'addUp', { mid: target });
@@ -1309,7 +1328,7 @@ window.__ModuleLoader__.load({
               }
             }, { disabled: busyDisabled }),
             !cookie || !cookie.present
-              ? h('span', { style: S.warnText }, '未设置 B 站 cookie 时无法投稿；虎牙录制不需要 cookie，直接在下方列表填房间号即可')
+              ? h('span', { style: S.warnText }, '发布目标是 B 站时才需要 B 站 cookie；选夸克网盘则只需夸克 cookie（抖音录制另有 douyin_cookie.txt，视频号录制用下面的「视频号凭据」）')
               : null,
             authMsg ? h('span', { style: authedStyle(authMsg) }, authMsg) : null,
           ),
@@ -1377,6 +1396,9 @@ window.__ModuleLoader__.load({
             },
               h('option', { value: 'bili' }, 'B站'),
               h('option', { value: 'huya' }, '虎牙'),
+              h('option', { value: 'douyin' }, '抖音'),
+              h('option', { value: 'wx' }, '视频号'),
+              h('option', { value: 'custom' }, '直连地址'),
             ),
             h(
               'div',
@@ -1386,7 +1408,13 @@ window.__ModuleLoader__.load({
                 setNewMid,
                 addPlat === 'huya'
                   ? '虎牙房间号，比如 919191（也可直接贴 huya.com 链接）'
-                  : 'B站 UID 或直播间号（也可直接贴直播间链接）',
+                  : addPlat === 'douyin'
+                    ? '抖音直播间号，比如 521332990482（也可直接贴 live.douyin.com 链接）'
+                    : addPlat === 'wx'
+                      ? 'liveId 或 channels.weixin.qq.com/live/...'
+                      : addPlat === 'custom'
+                        ? 'm3u8 / flv / rtmp 地址'
+                        : 'B站 UID 或直播间号（也可直接贴直播间链接）',
                 busyDisabled,
               ),
             ),
@@ -1445,7 +1473,10 @@ window.__ModuleLoader__.load({
           h(
             'div',
             { style: Object.assign({}, S.tiny, { marginTop: '2px' }) },
-            ((up.platform || 'bili') === 'huya' ? '虎牙' : 'B站') +
+            ((up.platform || 'bili') === 'huya' ? '虎牙'
+              : (up.platform || 'bili') === 'douyin' ? '抖音'
+                : (up.platform || 'bili') === 'wx' ? '视频号'
+                  : (up.platform || 'bili') === 'custom' ? '直连' : 'B站') +
               ' 直播间 ' + (up.roomId != null ? up.roomId : '-') +
               (up.online != null ? ' · 人气 ' + up.online : '') +
               (mid ? ' · UID ' + mid : ''),
@@ -1646,7 +1677,7 @@ window.__ModuleLoader__.load({
 
       if (!queueList.length) {
         queueChildren.push(
-          h('div', { key: 'empty', style: S.tiny }, '队列是空的。直播录完并收尾后，分P会出现在这里等你投稿。'),
+          h('div', { key: 'empty', style: S.tiny }, '队列是空的。直播录完并收尾后，分P会出现在这里等你上传或投稿。'),
         );
       } else if (!visible.length) {
         queueChildren.push(h('div', { key: 'empty2', style: S.tiny }, '当前筛选下没有条目。'));
@@ -2034,6 +2065,55 @@ window.__ModuleLoader__.load({
             ),
           ));
 
+          setChildren.push(h('div', { key: 'secTarget', style: S.sec },
+            h('div', { style: S.secttl }, '发布目标'),
+            field('录完往哪里送',
+              selectBox(form.publishTarget, [['quark', '夸克网盘'], ['bili', 'B 站投稿']], function (v) {
+                patchForm('publishTarget', v);
+              }, busyDisabled),
+              form.publishTarget === 'quark'
+                ? '上传到夸克网盘，传完自动核对大小、删本地。不占用 B 站投稿配额。'
+                : '走原来的 B 站投稿流程（需要 B 站 cookie，受账号投稿限流影响）。'),
+            form.publishTarget === 'quark'
+              ? h('div', null,
+                  field('夸克目标目录', textInput(form.quarkDirPath, function (v) {
+                    patchForm('quarkDirPath', v);
+                  }, '/直播小助手录播', busyDisabled),
+                    '支持多级路径（如 /录播/虎牙），不存在会在上传时自动创建'),
+                  h('div', { style: Object.assign({}, S.stepper, { marginTop: '6px' }) },
+                    button(busy === 'quarkDirs' ? '读取中…' : '浏览夸克目录', async function () {
+                      const r = await act('quarkDirs', 'quarkDirs', { fid: '' });
+                      if (r.ok) {
+                        setQuarkDirs(r.dirs || []);
+                        setQuarkMsg('');
+                      } else {
+                        setQuarkDirs(null);
+                        setQuarkMsg(r.error || '读取失败');
+                      }
+                    }, { className: 'blbtn', disabled: busyDisabled }),
+                    quarkDirs && quarkDirs.length
+                      ? button('收起列表', function () { setQuarkDirs(null); }, { className: 'blbtn' })
+                      : null,
+                  ),
+                  quarkMsg ? h('div', { style: S.warnText }, quarkMsg) : null,
+                  quarkDirs && quarkDirs.length
+                    ? h('div', { style: Object.assign({}, S.tiny, { marginTop: '6px' }) },
+                        '根目录下的文件夹（点名字填入目标目录）：')
+                    : null,
+                  quarkDirs
+                    ? h('div', { style: { display: 'flex', flexWrap: 'wrap', gap: '6px', marginTop: '4px' } },
+                        quarkDirs.map(function (d) {
+                          return button(d.name, function () {
+                            patchForm('quarkDirPath', '/' + d.name);
+                            patchForm('quarkDirName', d.name);
+                            setQuarkDirs(null);
+                          }, { className: 'blbtn', key: d.fid });
+                        }))
+                    : null,
+                )
+              : null,
+          ));
+
           setChildren.push(h('div', { key: 'secPub', style: S.sec },
             h('div', { style: S.secttl }, '发布默认值'),
             field('标题模板', textInput(form.titleTemplate, function (v) {
@@ -2191,6 +2271,84 @@ window.__ModuleLoader__.load({
                 : null,
             ),
             authMsg ? h('div', { style: authedStyle(authMsg) }, authMsg) : null,
+          ));
+
+          if (form.publishTarget === 'quark') {
+            setChildren.push(h('div', { key: 'secQuark', style: S.sec },
+              h('div', { style: S.secttl }, '夸克网盘凭据'),
+              h('div', { style: Object.assign({}, S.tiny, { marginBottom: '6px' }) },
+                '浏览器登录夸克网盘 → F12 → Network → 任意请求的 Cookie 整行复制（必须含 __puus）。只写入本机后端目录，界面不回显。'),
+              h('div', { style: Object.assign({}, S.tiny, { marginBottom: '6px' }) },
+                quarkMsg && quarkMsg.indexOf('有效') >= 0 ? quarkMsg : '当前：未知（点「检查夸克凭据」确认）'),
+              h('textarea', {
+                className: 'blinput',
+                rows: 3,
+                autoComplete: 'off',
+                spellCheck: false,
+                placeholder: '在这里粘贴夸克整行 cookie，保存后输入框清空',
+                value: quarkCookieText,
+                onChange: function (e) { setQuarkCookieText(e.target.value); },
+              }),
+              h('div', { style: Object.assign({}, S.stepper, { marginTop: '6px' }) },
+                button(busy === 'quarkCheck' ? '检查中…' : '检查夸克凭据', async function () {
+                  const r = await act('quarkCheck', 'quarkCheck', {});
+                  if (r.ok) {
+                    const names = (r.roots || []).map(function (d) { return d.name; }).join('、');
+                    setQuarkMsg('夸克凭据有效' + (r.account && r.account.nickname ? '（' + r.account.nickname + '）' : '') +
+                      (names ? '　根目录：' + names : ''));
+                  } else {
+                    setQuarkMsg(r.error || '检查失败');
+                  }
+                }, { className: 'blbtn', disabled: busyDisabled }),
+                button(quarkCookieText.trim() ? '保存夸克 cookie' : '粘贴后才能保存', async function () {
+                  const r = await act('quarkSaveCookie', 'quarkSaveCookie', { cookie: quarkCookieText });
+                  if (r.ok) {
+                    setQuarkCookieText('');
+                    setQuarkMsg('夸克 cookie 已保存');
+                  } else {
+                    setQuarkMsg(r.error || '保存失败');
+                  }
+                }, { className: 'blbtn blbtnPrimary', disabled: busyDisabled || !quarkCookieText.trim() }),
+              ),
+            ));
+          }
+
+          // ---------------- 视频号凭据（录制侧的 cookie，和发布目标无关，所以不放进上面的条件里）
+          setChildren.push(h('div', { key: 'secWx', style: S.sec },
+            h('div', { style: S.secttl }, '视频号凭据'),
+            h('div', { style: Object.assign({}, S.tiny, { marginBottom: '6px' }) },
+              '微信打开任意视频号直播 → F12 → Network → get_live_info 请求 → 复制整行 Cookie（需含 sessionid 与 wxuin）。只写入本机后端目录，界面不回显。'),
+            h('div', { style: Object.assign({}, S.tiny, { marginBottom: '6px' }) },
+              wxMsg || '当前：未知（点「检查视频号凭据」确认）'),
+            h('textarea', {
+              className: 'blinput',
+              rows: 3,
+              autoComplete: 'off',
+              spellCheck: false,
+              placeholder: '在这里粘贴视频号整行 cookie，保存后输入框清空',
+              value: wxCookieText,
+              onChange: function (e) { setWxCookieText(e.target.value); },
+            }),
+            h('div', { style: Object.assign({}, S.stepper, { marginTop: '6px' }) },
+              button(busy === 'wxCheck' ? '检查中…' : '检查视频号凭据', async function () {
+                const r = await act('wxCheck', 'wxCheck', {});
+                if (r && r.ready) {
+                  setWxMsg(r.note || '视频号凭据有效');
+                } else {
+                  setWxMsg((r && r.error) || '检查失败：cookie 无效或未登录');
+                }
+              }, { className: 'blbtn', disabled: busyDisabled }),
+              button(wxCookieText.trim() ? '保存视频号 cookie' : '粘贴后才能保存', async function () {
+                const r = await act('wxSaveCookie', 'wxSaveCookie', { cookie: wxCookieText });
+                if (r && r.ok) {
+                  setWxCookieText('');
+                  const okNow = r.check && r.check.ready;
+                  setWxMsg('视频号 cookie 已保存' + (okNow ? '，凭据有效' : '（点「检查视频号凭据」再确认登录态）'));
+                } else {
+                  setWxMsg((r && r.error) || '保存失败');
+                }
+              }, { className: 'blbtn blbtnPrimary', disabled: busyDisabled || !wxCookieText.trim() }),
+            ),
           ));
         }
       }

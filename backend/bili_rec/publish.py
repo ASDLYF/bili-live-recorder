@@ -5,6 +5,7 @@ import re
 import shutil
 import time
 
+from . import quarkpub
 from . import upload as up
 from .util import fmt_size
 
@@ -21,7 +22,13 @@ def publish_items(store, settings, cookie, item_ids, log, delete_local=None):
     所有投稿都必须从这里进来：daemon 的三个 worker（rolling / catchup / retry）
     和用户在面板上点的「重试」最后都落到这个函数。抢到跨进程锁之后才真正开投，
     否则两边同时提交只会让 B 站的 21070 越撞越久。
+
+    publishTarget=quark 时改走夸克网盘（不碰 B 站 cookie、不吃账号限流），
+    也不占 B 站投稿锁 —— 两条路互不影响。
     """
+    if (settings.get('publishTarget') or 'bili') == 'quark':
+        return quarkpub.publish_items(store, settings, item_ids, log,
+                                      delete_local=delete_local)
     if not store.acquire_publish_lock():
         log('另一个投稿进程正在提交稿件，本次跳过 %d 条（避免撞频率限制）',
             len(item_ids or []))

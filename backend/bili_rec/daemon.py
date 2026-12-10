@@ -28,6 +28,24 @@ def disk_free_gb(path):
         return 999.0
 
 
+def room_key(platform, value):
+    """把 ups.json 里的 roomId 归一成「能直接传给 platforms.*」的房间号。
+
+    bili / huya / douyin 是数字直播间号；custom（直连 m3u8/flv/rtmp 完整地址）和
+    wx（视频号 liveId）存的是字符串。以前这里无条件 int()，只要监控列表里有一条
+    custom/wx，整个轮询就会在 int() 上抛 ValueError 被主循环 catch 掉 ——
+    表现为「所有主播都不再开播检测」，录制链路等于没接通。
+    """
+    if platform in (platforms.CUSTOM, platforms.WX):
+        return str(value or '').strip()
+    if isinstance(value, str):
+        value = value.strip()
+    try:
+        return int(value or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
 class Daemon:
     # 撞 21070（投稿频率过快）后的全局冷却：第一次 60 秒，之后每次翻倍，封顶 30 分钟。
     # 这个状态必须是 daemon 级的，不能每个 worker 各算各的 —— B 站限的是**账号**，
@@ -210,7 +228,8 @@ class Daemon:
                 continue
             plat = up.get('platform') or platforms.BILI
             ctx = self.recorders.get(mid)
-            room_id = int(up.get('roomId') or 0)
+            # 注意：custom / wx 的 roomId 是字符串（地址 / liveId），不能 int()
+            room_id = room_key(plat, up.get('roomId'))
             info = None
             try:
                 # B站老数据可能只有 UID 没有房间号，先补一次
@@ -218,7 +237,7 @@ class Daemon:
                     it = live.room_of_mid(mid, cookie=self.cookie)
                     if it:
                         self.store.upsert_up({**up, 'roomId': it['roomId']})
-                        room_id = int(it['roomId'])
+                        room_id = room_key(plat, it['roomId'])
                 if room_id:
                     info = platforms.room_info(plat, room_id, cookie=self.cookie)
             except Exception as e:
@@ -250,11 +269,16 @@ class Daemon:
                     self.log('磁盘剩余 %.1fGB 低于阈值，不开始录制', free)
             else:
                 if ctx and not ctx.get('stopping'):
-                    # 连续两次都判未开播才停：主播短暂掉线/接口抖动不要切成两段
+                    # 「这一轮判未开播」也别立刻收工：接口抖一下就把一场直播切成两段。
+                    # 次数跟 capture 层保持一致（settings.offlineHits，默认 3），
+                    # 下限 2——设成 1 等于取消防抖。
                     hits = self._offline_hits.get(mid, 0) + 1
                     self._offline_hits[mid] = hits
-                    if hits >= 2:
+                    need = max(2, int(settings.get('offlineHits') or 3))
+                    if hits >= need:
                         self._stop_recording(mid, reason='直播已结束')
+                    else:
+                        self.log('%s 判未开播（第 %d/%d 次），继续观察', mid, hits, need)
 
         # 被移除 / 被暂停的 UP 主：录制线程不会自己停，这里主动收尾。
         # 否则 remove 之后进程还在往 flv 里写，直到手动 stop 或磁盘写满。
@@ -272,11 +296,11 @@ class Daemon:
     def _start_recording(self, up, settings, manual=False):
         mid = str(up.get('mid') or '')
         plat = up.get('platform') or platforms.BILI
-        room_id = int(up.get('roomId') or 0)
+        room_id = room_key(plat, up.get('roomId'))
         if not room_id and plat == platforms.BILI:
             try:
                 info = live.room_of_mid(mid, cookie=self.cookie)
-                room_id = int((info or {}).get('roomId') or 0)
+                room_id = room_key(plat, (info or {}).get('roomId'))
             except Exception as e:
                 self.log('拿不到直播间：%s', e)
         if not room_id:
@@ -425,6 +449,11 @@ class Daemon:
         ids = list(item_ids or [])
         if not ids:
             return {'done': [], 'failed': [], 'cooling': False, 'retryable': False}
+        # 夸克网盘是自家存储，没有「账号投稿频率」这回事：冷却、串行、退避全都不适用
+        if (settings.get('publishTarget') or 'bili') == 'quark':
+            out = publish.publish_items(self.store, settings, self.cookie, ids, log)
+            out.setdefault('cooling', False)
+            return out
         base = int(settings.get('publishCooldownBase') or self.PUB_COOLDOWN_BASE)
         cap = int(settings.get('publishCooldownMax') or self.PUB_COOLDOWN_MAX)
         # 先在锁外瞄一眼冷却：省得每轮都白抢锁、白读一遍队列
@@ -659,9 +688,20 @@ class Daemon:
                                        only_indexes=idx, keep_session_open=True)
             items = res.get('items') or []
             if not items:
+                # 有字节数却没产出成品 = 原始文件在投稿前就没了（异常），
+                # 这种绝不能标 published —— 标了就永远不会再处理，等于静默丢失。
+                # 2026-12-07 不二丸叽 P2/P4/P6 就是这样丢的。
                 for i in idx:
-                    sess.update_part(i, {'published': True, 'publishedAt': time.time(),
-                                         'skipReason': 'empty'})
+                    p = next((x for x in pend if int(x['index']) == int(i)), {})
+                    nbytes = p.get('bytes') or 0
+                    if nbytes >= 50 * 1024 * 1024:
+                        sess.update_part(i, {'rawMissing': True,
+                                             'skipReason': 'raw_missing'})
+                        self.log('滚动投稿异常：分P%s 登记 %.1f MB 但原始文件已不在（不标已发布）',
+                                 i, nbytes / 1024.0 / 1024.0)
+                    else:
+                        sess.update_part(i, {'published': True, 'publishedAt': time.time(),
+                                             'skipReason': 'empty'})
                 continue
             out = self._publish_gate(settings, [i['id'] for i in items], log, 'rolling')
             ok_ids = set(out.get('done') or [])

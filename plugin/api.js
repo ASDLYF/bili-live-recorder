@@ -453,6 +453,31 @@ async function doAction(body, paths, deps) {
       const r = await backend(['settings', 'set', '--json', JSON.stringify(patch)]);
       return r.json || { ok: false, error: '保存失败' };
     }
+    case 'quarkDirs': {
+      const fid = String((body && body.fid) || '');
+      const r = await backend(['quark', 'dirs', '--fid', fid]);
+      return r.json || { ok: false, error: '列出目录失败' };
+    }
+    case 'quarkCheck': {
+      const r = await backend(['quark', 'check']);
+      return r.json || { ok: false, error: '检查失败' };
+    }
+    case 'quarkSaveCookie': {
+      const cookie = String((body && body.cookie) || '').trim();
+      if (!cookie) return { ok: false, error: 'cookie 为空' };
+      const r = await backend(['quark', 'save-cookie', '--cookie', cookie]);
+      return r.json || { ok: false, error: '保存失败' };
+    }
+    case 'wxCheck': {
+      const r = await backend(['wx', 'check']);
+      return r.json || { ok: false, error: '检查失败' };
+    }
+    case 'wxSaveCookie': {
+      const cookie = String((body && body.cookie) || '').trim();
+      if (!cookie) return { ok: false, error: 'cookie 为空' };
+      const r = await backend(['wx', 'save-cookie', '--cookie', cookie]);
+      return r.json || { ok: false, error: '保存失败' };
+    }
     case 'publish': {
       const ids = Array.isArray(body.ids) ? body.ids.map(String) : [];
       if (!ids.length) return { ok: false, error: '没勾选要发布的条目' };

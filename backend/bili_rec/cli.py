@@ -383,6 +383,61 @@ def cmd_settings(args, out):
     out.fail('未知 settings 动作：%s' % args.action)
 
 
+def cmd_quark(args, out):
+    """夸克网盘：列目录 / 解析目录 / 存 cookie / 检查凭据。"""
+    from . import quark as qk
+    try:
+        if args.action == 'save-cookie':
+            path = qk.save_cookie(args.cookie or '')
+            out.set(ok=True, path=path, cookieFile=path)
+            return
+        if args.action == 'check':
+            try:
+                q = qk.client()
+                acct = qk.account_info(q)
+                roots = qk.list_dirs(q)
+                out.set(ok=True, ready=True, account=acct,
+                        roots=roots, cookieFile=qk.cookie_path())
+            except qk.QuarkNotReady as e:
+                out.set(ok=False, ready=False, error=str(e), cookieFile=qk.cookie_path())
+            return
+        q = qk.client()
+        if args.action == 'dirs':
+            fid = args.fid or qk.ROOT_FID
+            out.set(ok=True, fid=fid, dirs=qk.list_dirs(q, fid))
+            return
+        if args.action == 'resolve':
+            r = qk.resolve_path(q, args.path, create=not args.no_create)
+            out.set(ok=True, **r)
+            return
+    except qk.QuarkNotReady as e:
+        out.set(ok=False, ready=False, error=str(e))
+        return
+    except Exception as e:
+        out.set(ok=False, error='%s: %s' % (type(e).__name__, e))
+        return
+    out.fail('未知 quark 动作：%s' % args.action)
+
+
+def cmd_wx(args, out):
+    """视频号：存 cookie / 检查 cookie 是否还有登录态。"""
+    if args.action == 'save-cookie':
+        try:
+            path = platforms.save_wx_cookie(args.cookie or '')
+        except Exception as e:
+            out.set(ok=False, ready=False, error=str(e),
+                    cookieFile=platforms.wx_cookie_path())
+            return
+        # 存完顺手探一次活，省得用户再点一次「检查」
+        out.set(ok=True, path=path, cookieFile=path,
+                check=platforms.wx_check())
+        return
+    if args.action == 'check':
+        out.set(**platforms.wx_check(args.cookie or ''))
+        return
+    out.fail('未知 wx 动作：%s' % args.action)
+
+
 def cmd_auth(args, out):
     store, cookie, cookie_file = make_ctx(args)
     ok, info, _raw = live.nav(cookie)
@@ -462,7 +517,13 @@ def cmd_probe(args, out):
     store, cookie, _ = make_ctx(args)
     plat = (getattr(args, 'platform', '') or platforms.BILI).strip() or platforms.BILI
     try:
-        if plat == platforms.HUYA:
+        if plat in (platforms.CUSTOM, platforms.WX):
+            # 这两个平台的 room 是字符串（完整 URL / liveId），不能走 int()
+            room = (args.mid or '').strip()
+            if not room:
+                out.fail('%s 要 --mid <地址或 liveId>' % platforms.label(plat))
+                return
+        elif plat == platforms.HUYA:
             room = int(args.room or args.mid or 0)
             if not room:
                 out.fail('虎牙要 --room 房间号')
@@ -551,7 +612,7 @@ def build_parser():
     p = new('ups')
     p.add_argument('action', choices=['list', 'add', 'remove', 'toggle'])
     p.add_argument('--mid', default='')
-    p.add_argument('--platform', default='', help='bili / huya，留空按输入自动判断')
+    p.add_argument('--platform', default='', help='bili / huya / douyin / wx / custom，留空按输入自动判断')
     p.add_argument('--enabled', type=int, default=1)
 
     p = new('record')
@@ -585,7 +646,18 @@ def build_parser():
     p = new('probe')
     p.add_argument('--mid', default=''); p.add_argument('--room', type=int, default=0)
     p.add_argument('--qn', type=int, default=0)
-    p.add_argument('--platform', default='', help='bili / huya')
+    p.add_argument('--platform', default='', help='bili / huya / douyin / wx / custom')
+
+    p = new('quark')
+    p.add_argument('action', choices=['dirs', 'resolve', 'save-cookie', 'check'])
+    p.add_argument('--fid', default='')
+    p.add_argument('--path', default='')
+    p.add_argument('--cookie', default='')
+    p.add_argument('--no-create', dest='no_create', action='store_true')
+
+    p = new('wx')
+    p.add_argument('action', choices=['save-cookie', 'check'])
+    p.add_argument('--cookie', default='')
 
     p = new('upload-test')
     p.add_argument('--file', required=True)
@@ -602,7 +674,8 @@ COMMANDS = {
     'status': cmd_status, 'ups': cmd_ups, 'record': cmd_record, 'daemon': cmd_daemon,
     'queue': cmd_queue, 'settings': cmd_settings, 'auth': cmd_auth,
     'publish-options': cmd_publish_options, 'sessions': cmd_sessions, 'log': cmd_log,
-    'probe': cmd_probe, 'upload-test': cmd_upload_test,
+    'probe': cmd_probe, 'upload-test': cmd_upload_test, 'quark': cmd_quark,
+    'wx': cmd_wx,
 }
 
 
